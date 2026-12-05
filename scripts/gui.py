@@ -134,7 +134,8 @@ def default_globals():
             "map_rotate_z": config.MAP_ROTATE_Z, "view_azimuth": config.VIEW_AZIMUTH, "view_elevation": config.VIEW_ELEVATION,
             "view_roll": config.VIEW_ROLL, "view_distance": config.VIEW_DISTANCE,
             "mirror_leds": list(common.parse_mirror(config.MIRROR_LEDS) or []), "mirror_angle": float(config.MIRROR_ANGLE),
-            "mirror_mode": config.MIRROR_MODE}
+            "mirror_mode": config.MIRROR_MODE, "unmapped": "xmas chase", "unmapped_brightness": 0.3,
+            "unmapped_behind": True}
 
 
 def view_from_globals(g):
@@ -238,6 +239,7 @@ class Engine:
         self.sent_fps, self.live_error = 0, ""
         self.last_frame = None                              # the newest frame of the live deck, for the 3D map viewer
         self._leds_cache = (None, None)
+        self._missing_cache = (None, [])
 
     # -- helpers
     def namespace(self, deck):
@@ -261,10 +263,16 @@ class Engine:
 
     def real_leds(self):
         g = self.g
-        key = (g["map"], g["skip_first"], g["skip_last"], g["min_y"], g["max_y"], g["flip_v"], g["flip_x"],
+        path = g["map"] or common.newest_map()
+        try:
+            mtime = os.path.getmtime(path)                  # a reconstruct rewrites the map: load it again
+        except OSError:
+            mtime = None
+        key = (path, mtime, g["skip_first"], g["skip_last"], g["min_y"], g["max_y"], g["flip_v"], g["flip_x"],
                tuple(view_from_globals(g)))
         if self._leds_cache[0] != key:
-            path = g["map"] or common.newest_map()
+            if self._leds_cache[0] is not None and self._leds_cache[0][0] == path and self._leds_cache[0][1] != mtime:
+                self.gver += 1                              # the map file changed: the decks rebuild on it
             try:
                 leds = common.load_map(path, g["flip_v"], g["skip_first"], g["skip_last"], g["min_y"], g["max_y"], g["flip_x"],
                                        view_from_globals(g))
@@ -279,6 +287,23 @@ class Engine:
                 log.warning("the map has LED numbers above the LED count (%s): those LEDs are never sent", g["leds"])
             self._leds_cache = (key, leds)
         return self._leds_cache[1]
+
+    def missing_leds(self):
+        """LED numbers below the LED count that the map file has no position for."""
+        g = self.g
+        path = g["map"] or common.newest_map()
+        try:
+            key = (path, os.path.getmtime(path), g["leds"])
+        except OSError:
+            return []
+        if self._missing_cache[0] != key:
+            try:
+                mapped = common.map_indices(path)
+            except (OSError, ValueError, KeyError):
+                mapped = set(range(g["leds"]))
+            self._missing_cache = (key, [i for i in range(g["leds"]) if i not in mapped])
+            log.info("%d LEDs are not in the map %s", len(self._missing_cache[1]), path)
+        return self._missing_cache[1]
 
     def virtual_leds(self):
         """A fine grid over the same area as the real LEDs, numbered in a snake from the bottom."""
@@ -370,10 +395,16 @@ class Engine:
     def live_loop(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         seq, next_tick, win_start, win_n = 0, time.perf_counter(), time.perf_counter(), 0
-        last_report, last_send_error = 0.0, 0.0
+        last_report, last_send_error, last_map_check = 0.0, 0.0, 0.0
         while not self.stop:
             fps = max(5, min(100, float(self.g["fps"])))
             frame = None
+            if time.time() - last_map_check > 1.0:          # notices a reconstruct rewriting the map file
+                last_map_check = time.time()
+                try:
+                    self.real_leds()
+                except BaseException:
+                    pass
             try:
                 frame = self.live_frame()
                 self.last_frame = frame
@@ -384,6 +415,13 @@ class Engine:
                 self.live_error = f"{type(e).__name__}: {e}"
                 self.insts[self.live] = None
                 time.sleep(0.5)
+            if frame is not None and not self.blackout:
+                try:
+                    frame = common.fill_unmapped(bytearray(frame), self.missing_leds(), self.g["unmapped"],
+                                                 float(self.g.get("unmapped_brightness", 0.3)), time.time(),
+                                                 behind=bool(self.g.get("unmapped_behind", True)))
+                except Exception:                           # never let the extra pattern stop the stream
+                    log.error("unmapped LED pattern failed", exc_info=True)
             if self.blackout:
                 frame = bytearray(self.g["leds"] * 3)
             if frame is not None and self.g["stream"]:
@@ -455,7 +493,7 @@ class Module:
     @staticmethod
     def url(host, path, **params):
         q = ("?" + urllib.parse.urlencode(params)) if params else ""
-        return f"http://{host}{path}{q}"
+        return f"http://{common.resolve(host)}{path}{q}"
 
     def poll_loop(self):
         while not self.stop:
@@ -1101,7 +1139,7 @@ class App:
         self.black_btn.pack(fill="x", padx=10, pady=6)
         self.section(mid, "ESP32 module")
         self.entry_row(mid, "Address(es)", "host", str, live=True)
-        self.entry_row(mid, "Most LEDs per module", "leds_per_module", int, live=True)
+        self.entry_row(mid, "LEDs per module (a or a,b,c)", "leds_per_module", common.parse_per_module, live=True)
         tk.Label(mid, text="Brightness", bg=PANEL, fg=FG, font=("Segoe UI", 9)).pack(anchor="w", padx=12)
         self.bri = tk.IntVar(value=80)
         scale = ttk.Scale(mid, from_=1, to=255, variable=self.bri)
@@ -1132,6 +1170,15 @@ class App:
         self.entry_row(mid, "Skip last LEDs", "skip_last", int)
         self.entry_row(mid, "Background", "background", str, colour=True)
         self.entry_row(mid, "Background brightness", "bg_brightness", float)
+        tk.Label(mid, text="LEDs missing from the map", bg=PANEL, fg=FG, font=("Segoe UI", 9)).pack(anchor="w", padx=12)
+        self.unmapped = ttk.Combobox(mid, values=list(common.UNMAPPED_MODES), state="readonly")
+        self.unmapped.set(self.g.get("unmapped", "off"))
+        self.unmapped.pack(fill="x", padx=12)
+        self.unmapped.bind("<<ComboboxSelected>>", lambda e: self.set_g("unmapped", self.unmapped.get()))
+        self.entry_row(mid, "Their brightness (0-1)", "unmapped_brightness", float, live=True)
+        self.behind = tk.BooleanVar(value=self.g.get("unmapped_behind", True))
+        ttk.Checkbutton(mid, text="Also behind the effects (no LED goes dark)", variable=self.behind,
+                        command=lambda: self.set_g("unmapped_behind", self.behind.get())).pack(anchor="w", padx=12, pady=2)
         self.entry_row(mid, "Frames per second", "fps", int, live=True)
         self.entry_row(mid, "Preview pixel size (cm)", "preview_pitch", float, live=True)
         return mid

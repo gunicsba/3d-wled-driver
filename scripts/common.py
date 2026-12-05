@@ -4,6 +4,7 @@ import csv
 import glob
 import os
 import socket
+import threading
 import time
 from collections import namedtuple
 
@@ -77,6 +78,78 @@ def new_frame(args):
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# What LEDs that aren't in the map show (they have no position, so the effects can't reach them)
+UNMAPPED_MODES = {"off": "dark", "xmas": "red / green / blue on every 3rd LED",
+                  "xmas chase": "red / green / blue, moving", "candy": "red / white stripes, moving"}
+_XMAS3 = [(255, 0, 0), (0, 200, 0), (0, 60, 255)]
+_CANDY = [(255, 0, 0), (255, 0, 0), (255, 255, 255), (255, 255, 255)]
+
+
+def map_indices(path):
+    """The LED numbers a map file has a position for."""
+    with open(path, newline="") as f:
+        return {int(r["index"]) for r in csv.DictReader(f) if r.get("index", "").strip()}
+
+
+# Gaps up to this many unmapped LEDs between two mapped ones sit inside an effect, so they take
+# their neighbours' colours instead of the pattern (MariMapper misses single LEDs here and there)
+SHORT_GAP = 10
+
+
+def split_missing(missing, leds, short_gap=SHORT_GAP):
+    """Splits the unmapped LEDs into short gaps between two mapped LEDs [(first, last)] and the rest."""
+    missing = sorted(i for i in set(missing) if 0 <= i < leds)
+    runs = []
+    for i in missing:
+        if runs and i == runs[-1][1] + 1:
+            runs[-1][1] = i
+        else:
+            runs.append([i, i])
+    short, rest = [], []
+    for a, b in runs:
+        if a > 0 and b < leds - 1 and b - a + 1 <= short_gap:
+            short.append((a, b))
+        else:
+            rest.extend(range(a, b + 1))
+    return short, rest
+
+
+def fill_unmapped(frame, missing, mode, brightness, t, short_gap=SHORT_GAP, behind=False):
+    """
+    Short gaps of unmapped LEDs blend between the colours of the mapped LEDs either side, so an effect runs
+    on over them. The rest (long runs and the string ends) shows a simple pattern that needs no position.
+    With behind=True the pattern also sits behind the effects on every LED: wherever the effect is darker
+    than the pattern, the pattern shows, so no LED ever goes dark.
+    """
+    leds = len(frame) // 3
+    if not missing and not behind:
+        return frame
+    short, rest = split_missing(missing, leds, short_gap)
+    for a, b in short:
+        left, right = frame[(a - 1) * 3:a * 3], frame[(b + 1) * 3:(b + 2) * 3]
+        span = b - a + 2
+        for i in range(a, b + 1):
+            w = (i - a + 1) / span
+            frame[i * 3:i * 3 + 3] = bytes(int(l + (r - l) * w) for l, r in zip(left, right))
+    if mode == "off" or not (rest or behind):
+        return frame
+    if mode == "candy":
+        colours, step = _CANDY, int(t * 4)            # moves 4 LEDs a second
+    else:
+        colours, step = _XMAS3, (int(t * 2) if mode == "xmas chase" else 0)
+    k = max(0.0, min(1.0, brightness))
+    scaled = [bytes(int(v * k) for v in c) for c in colours]
+    n = len(scaled)
+    for i in rest:
+        frame[i * 3:i * 3 + 3] = scaled[(i + step) % n]
+    if behind:
+        sums = [sum(c) for c in scaled]
+        for i in range(leds):
+            c = (i + step) % n
+            if frame[i * 3] + frame[i * 3 + 1] + frame[i * 3 + 2] < sums[c]:
+                frame[i * 3:i * 3 + 3] = scaled[c]
+    return frame
 
 
 def newest_map():
@@ -306,8 +379,9 @@ def parser(description):
     ap.add_argument("--host", default=config.HOST,
                     help="module address; for several modules a comma separated list, in the order of the LEDs")
     ap.add_argument("--leds", type=int, default=config.LEDS, help="LED count in total (over all modules)")
-    ap.add_argument("--leds-per-module", type=int, default=config.LEDS_PER_MODULE,
-                    help="LEDs each module drives (the string is split over the hosts in this many)")
+    ap.add_argument("--leds-per-module", type=parse_per_module, default=config.LEDS_PER_MODULE,
+                    help="LEDs each module drives: one number for all, or one per host in the same order, "
+                         "e.g. 690,999,600,395")
     ap.add_argument("--map", default=config.MAP, help="map CSV (default: newest curtain map)")
     ap.add_argument("--fps", type=float, default=config.FPS)
     ap.add_argument("--skip-first", type=int, default=config.SKIP_FIRST, help="leave the first N LEDs dark")
@@ -376,22 +450,86 @@ def ddp_packets(frame, seq):
         yield bytes((flags, seq, 0x01, 0x01)) + offset.to_bytes(4, "big") + len(data).to_bytes(2, "big") + data
 
 
+# Module names (xmas-name.local) are looked up once and then again in the background every RESOLVE_SECONDS: a
+# lookup takes up to ~100 ms, far too slow to do for every packet. The module may get a new IP when the WiFi or the
+# phone hotspot restarts, and the name keeps finding it.
+RESOLVE_SECONDS = 30
+_resolved = {}                       # host -> (ip, time looked up)
+_resolving = set()
+_resolve_lock = threading.Lock()
+
+
+def _lookup(host):
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError:
+        ip = None
+    with _resolve_lock:
+        _resolving.discard(host)
+        if ip:
+            _resolved[host] = (ip, time.time())
+
+
+def resolve(host):
+    """The IP of a module given by address or name; a name is cached and refreshed in the background."""
+    try:
+        socket.inet_aton(host)
+        return host                  # already an IPv4 address
+    except OSError:
+        pass
+    with _resolve_lock:
+        known = _resolved.get(host)
+        stale = known is None or time.time() - known[1] > RESOLVE_SECONDS
+        start = stale and known is not None and host not in _resolving
+        if start:
+            _resolving.add(host)
+    if known is None:
+        _lookup(host)                # nothing to fall back on yet: wait for the first lookup
+        known = _resolved.get(host)
+        return known[0] if known else host
+    if start:
+        threading.Thread(target=_lookup, args=(host,), daemon=True).start()
+    return known[0]
+
+
 def parse_hosts(spec):
     """"a,b,c" (or a list) as a list of addresses."""
     items = spec.split(",") if isinstance(spec, str) else spec
     return [h.strip() for h in items if h.strip()]
 
 
+def parse_per_module(spec):
+    """LEDs per module as given in the settings: one number for every module (1000), or one per module in the
+    order of HOST ("690,999,600,395" or a list). Returns an int or a normalised "a,b,c" string."""
+    parts = [int(x) for x in (spec.split(",") if isinstance(spec, str) else
+                              spec if isinstance(spec, (list, tuple)) else [spec]) if str(x).strip()]
+    if not parts or any(p < 1 for p in parts):
+        raise ValueError(f"bad LEDs per module: {spec!r}")
+    return parts[0] if len(parts) == 1 else ",".join(map(str, parts))
+
+
+def module_counts(per_module, count):
+    """The most LEDs each of `count` modules drives; a list shorter than the hosts repeats its last number."""
+    spec = parse_per_module(per_module)
+    parts = [int(x) for x in str(spec).split(",")]
+    return (parts + [parts[-1]] * count)[:count]
+
+
 def module_leds(total, per_module, count):
     """How many LEDs each of `count` modules shows when `total` LEDs are filled module by module."""
-    return [max(0, min(per_module, total - k * per_module)) for k in range(count)]
+    out = []
+    for most in module_counts(per_module, count):
+        out.append(max(0, min(most, total)))
+        total -= out[-1]
+    return out
 
 
 def check_modules(host_spec, total, per_module):
     hosts = parse_hosts(host_spec)
-    if len(hosts) * per_module < total:
-        print(f"WARNING: {total} LEDs need {-(-total // per_module)} modules of {per_module} but only {len(hosts)} "
-              f"host(s) are listed: the last {total - len(hosts) * per_module} LEDs have nowhere to go")
+    room = sum(module_counts(per_module, len(hosts)))
+    if room < total:
+        print(f"WARNING: {total} LEDs but the {len(hosts)} host(s) drive only {room} ({per_module} per module): "
+              f"the last {total - room} LEDs have nowhere to go")
 
 
 def send_frame(sock, host_spec, per_module, frame, seq):
@@ -399,11 +537,13 @@ def send_frame(sock, host_spec, per_module, frame, seq):
     hosts = parse_hosts(host_spec)
     if len(hosts) == 1:
         for packet in ddp_packets(frame, seq):
-            sock.sendto(packet, (hosts[0], 4048))
+            sock.sendto(packet, (resolve(hosts[0]), 4048))
         return
-    step = per_module * 3
-    for k, host in enumerate(hosts):
-        part = frame[k * step:(k + 1) * step]
+    start = 0
+    for host, most in zip(hosts, module_counts(per_module, len(hosts))):
+        host = resolve(host)
+        part = frame[start * 3:(start + most) * 3]
+        start += most
         if not part:
             break
         for packet in ddp_packets(part, seq):

@@ -46,7 +46,7 @@ Later updates go over WiFi, either with `pio run -e xmas_ota -t upload --upload-
 
 This step is required for the 3D features: MariMapper films the string from a few camera positions and works out where every LED is in 3D space. Install it from its own repository and keep it next to this project (it is not part of it).
 
-Hang the string the way it will stay, and run MariMapper from a phone or webcam: `marimapper --backend wled --server <module IP>`. Copy the resulting map to `maridata/` (git-ignored). The scripts read three kinds of map:
+Hang the string the way it will stay, and run MariMapper from a phone or webcam: `marimapper wled --server <module IP>` (the backend name comes first, then its options). With several modules and cameras, list them all, in the order of the string: `marimapper wled --device 2,3,4 --server <IP 1>,<IP 2>,<IP 3>` (several servers and cameras need the [gunicsba fork](https://github.com/gunicsba/marimapper)). Copy the resulting map to `maridata/` (git-ignored). The scripts read three kinds of map:
 
 - MariMapper's **3D** map (`led_map_3d.csv`, with `x,y,z` columns): see [Looking at a 3D map](#looking-at-a-3d-map) below. This is the one to use for anything that isn't flat.
 - A CSV with `index,x_cm,y_cm` columns (positions in centimetres, y up).
