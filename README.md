@@ -105,9 +105,23 @@ Every effect also runs on its own: `py scripts/snow.py`, `py scripts/tree.py`, a
 | Hungarian flag | `flag_hu.py` | The flag waving in the wind, with gusts |
 | Snowfall | `snow.py` | Flakes of different sizes, with a snow pile that grows and melts |
 | DVD shapes | `dvd.py` | Shapes bouncing around like the DVD logo, with a flash on a corner hit |
+| Fireworks | `fireworks.py` | Rockets shoot up and burst into sparks of a random colour (or Christmas / Hungarian colours) that fall and twinkle out |
+| Colour waves | `waves.py` | Bands of colour (red, green, blue by default, any list) rolling across; soft or hard, with dark gaps and a water-like wobble |
+| Dancing stickman | `stickman.py` | The music visualiser's dancer, but to a tempo you set (`--bpm`), no music needed |
 | Tetris | `tetris.py` | Playable with the keyboard, or with a bot (`--demo`); `--simple` uses square blocks |
 | Pong | `pong.py` | One bar at the bottom, keep the ball in the air; it speeds up on every bounce |
 | Music | `music.py` | Reacts to whatever your PC plays: spectrum, VU, rainbow, rings, a flag with water droplets, a dancing stickman, a winking owl |
+
+Some effects are **heavy**: they take 25 ms or more per frame on the tractor's 2423 LEDs, and at 30 frames a second
+the app has 33 ms per frame for everything, previews included. The app marks them *heavy* in the effect list:
+snowfall, Hungarian flag, laser swords, DVD shapes, colliding lines, dancing Santa, Pong, spinning logo and tractor.
+If the stream stutters with one of them live, lower the frame rate or make the *Preview pixel size (cm)* bigger (the previews draw on a fine grid with many more
+pixels than the real LEDs).
+
+**Overlay:** the app can draw one more effect on top of the decks, on chosen LEDs only (*Overlay* in the middle panel, *Settings...* for its LEDs and effect). The overlay's LEDs are its whole picture, so an effect fills just that area, and with a mirror plane both sides of the object show it: on the tractor, the bonnet module (1689-2288) makes a good canvas for the flag, the stickman, fireworks or colour waves on both sides of the bonnet. *See-through* lets the decks show wherever the overlay is dark, which suits fireworks.
+
+The Hungarian flag can be kept to part of the picture with `--area-left`, `--area-right`, `--area-bottom` and
+`--area-top` (percent), for example `--area-left 30 --area-right 60` on the middle of the tractor.
 
 The app (`gui.py`) also has a **phone remote**: it shows its address (http://&lt;laptop IP&gt;:8080) under the Blackout
 button; open it on a phone on the same WiFi to pick effects, change their settings, crossfade, black out and set the

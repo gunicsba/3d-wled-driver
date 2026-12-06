@@ -287,6 +287,7 @@ The light show.
   LEDs in total + Apply.
 - **Map** panel: choose the map file, the **3D map view** (turn, zoom, upright turn, viewpoint presets, mirror
   plane with pick mode), *Mirror left-right*, what LEDs missing from the map do and how bright they are.
+- **Overlay** (middle panel, *Settings...*): one more effect drawn on top of the mix, on chosen LEDs only, for example a module (*or pick a module*). Those LEDs are its whole picture, and with a mirror plane both sides of the object show it. *See-through* lets the decks show where the overlay is dark. Any effect works; the flag, the stickman, fireworks and colour waves suit the tractor's bonnet.
 - Games (Tetris, Pong) take their keys from the app window while their deck is live.
 
 ### The highlighter (`scripts/highlight.py`)
@@ -330,7 +331,7 @@ lights stutter: a long gap only on the module points at the WiFi, a gap on the P
 Each runs in the app or on its own (`py scripts\snow.py`); `--help` lists its options, which work as command line
 flags too. The full table with what each one does is in the [README](../README.md#effects): sweep, tree, boom,
 collide, marquee, swords, pacman, logo, santa, tractor, police, lightbar, strobe, disco, rainbow, flag_hu, snow,
-dvd, tetris, pong and music (which listens to whatever the PC plays).
+dvd, fireworks, waves, stickman, tetris, pong and music (which listens to whatever the PC plays).
 
 ### Helpers
 
@@ -340,6 +341,7 @@ dvd, tetris, pong and music (which listens to whatever the PC plays).
 | `cameras.py` | Lists the webcams in MariMapper's numbering, with their names (`py scripts\cameras.py` prints them) |
 | `common.py` | Loading maps, the shared command line flags, sending frames to the modules, module names and LED splits |
 | `shapes.py` | Shapes for drawing pictures per LED |
+| `stick.py` | The dancing stick figure, shared by `stickman.py` and the music visualiser |
 | `audio.py` | Listens to the PC's sound output for the music effects (Windows) |
 | `remote.py` | The phone remote's web server, started by gui.py |
 | `make_gallery.py` | Redraws `docs/gallery.png` from every effect, without sending anything |
