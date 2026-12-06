@@ -15,6 +15,7 @@ The modules, LED split and map default to the XMasTractor app's saved settings. 
 the same time: both would stream to the modules and the picture would flicker between them.
 """
 import csv
+import glob
 import json
 import os
 import shlex
@@ -28,6 +29,7 @@ from tkinter import filedialog, ttk
 
 import numpy as np
 
+import cameras
 import common
 import config
 
@@ -45,14 +47,24 @@ DRAG_PIXELS = 4                  # a press that moves further than this rotates 
 ROTATE_PER_PIXEL = 0.4           # degrees
 ZOOM_STEP = 1.15                 # per scroll notch
 STATE_FILE = os.path.join(HERE, "highlight_state.json")   # the MariMapper settings, kept between runs
-MARIMAPPER_DEFAULTS = {"device": "0", "exposure": "-10", "dir": "", "extra": ""}
+MARIMAPPER_DEFAULTS = {"device": "0", "exposure": "-10", "threshold": "", "dir": "", "extra": ""}
+MARIMAPPER_FLAGS = {      # option: (label, default) - ticked means the option is given
+    "--no_preview": ("No placement preview (random LEDs between scans)", False),
+    "--no_sound": ("No sound when a scan ends", False),
+    "--no_background_subtraction": ("No background subtraction (count lights that are always on too)", False),
+    "--disable_movement_check": ("No camera movement check after a scan", False),
+    "--capture_only": ("Capture only: no live 3D map (build it later with marimapper_reconstruct)", False),
+}
+PREVIEW_SIZE = (360, 270)
+TICK = "✓"                  # a camera that is used
+PREVIEW_MS = 66                  # about 15 pictures a second
 VIEW_DEFAULTS = {"view": "front (x, y)", "flip_x": False, "flip_y": True,     # MariMapper's y usually points down
                  "turn": 0.0, "tilt": 0.0, "zoom": 1.0, "shift_x": 0.0, "shift_y": 0.0}
 
 
 def load_state():
     """The saved MariMapper settings and map view, with the defaults for anything not saved yet"""
-    out = dict(MARIMAPPER_DEFAULTS, **VIEW_DEFAULTS)
+    out = dict(MARIMAPPER_DEFAULTS, **VIEW_DEFAULTS, flags={}, nicknames={})
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             saved = json.load(f)
@@ -138,6 +150,38 @@ def parse_ranges(text):
     return leds
 
 
+def load_scans(folder):
+    """How many MariMapper 2D scans (led_map_2d_*.csv, index,u,v) saw each LED: {led: views}, and the scan count"""
+    views = {}
+    files = sorted(glob.glob(os.path.join(folder, "led_map_2d_*.csv"))) if folder else []
+    for f in files:
+        try:
+            with open(f, newline="") as fh:
+                for row in csv.DictReader(fh):
+                    i = int(row["index"])
+                    views[i] = views.get(i, 0) + 1
+        except (OSError, KeyError, ValueError):
+            continue
+    return views, len(files)
+
+
+def scans_version(folder):
+    """Changes when a scan is added or rewritten, so the statistics are worked out again only then"""
+    files = sorted(glob.glob(os.path.join(folder, "led_map_2d_*.csv"))) if folder else []
+    return folder, len(files), max((os.path.getmtime(f) for f in files), default=0)
+
+
+def gaps_of(missing):
+    """Runs of consecutive LED numbers as [first, last] lists"""
+    gaps = []
+    for i in sorted(missing):
+        if gaps and gaps[-1][1] == i - 1:
+            gaps[-1][1] = i
+        else:
+            gaps.append([i, i])
+    return gaps
+
+
 def leds_near(positions, centres, radius, led_count):
     """The mapped LEDs within radius of a centre, plus the unmapped runs that probably lie in that area."""
     centres = [c for c in centres if c in positions]
@@ -191,8 +235,13 @@ class App:
 
         root.title("Highlight LEDs")
         root.configure(padx=10, pady=10)
-        left = ttk.Frame(root)
-        left.grid(row=0, column=0, sticky="nw")
+        # the highlight controls on one tab, MariMapper's settings and cameras on the other
+        tabs = ttk.Notebook(root)
+        tabs.grid(row=0, column=0, sticky="nw")
+        left = ttk.Frame(tabs, padding=6)
+        tabs.add(left, text="Highlight")
+        mmtab = ttk.Frame(tabs, padding=6)
+        tabs.add(mmtab, text="MariMapper")
         right = ttk.Frame(root)
         right.grid(row=0, column=1, sticky="n", padx=(12, 0))
 
@@ -270,29 +319,26 @@ class App:
         self.status = ttk.Label(left, text="", foreground="#a33", wraplength=380)
         self.status.grid(sticky="w")
 
-        # -- MariMapper -----------------------------------------------------------------------------------------
+        # -- MariMapper: start it here, its settings are on the MariMapper tab -----------------------------------
         ttk.Separator(left).grid(sticky="we", pady=10)
         ttk.Label(left, text="MariMapper", font=("Segoe UI", 10, "bold")).grid(sticky="w")
+        ttk.Label(left, text="Cameras and options are on the MariMapper tab", foreground="#555").grid(sticky="w")
         st = load_state()
-        mrow = ttk.Frame(left)
-        mrow.grid(sticky="we", pady=(4, 0))
-        ttk.Label(mrow, text="Cameras (--device)").pack(side="left")
         self.mm = {k: tk.StringVar(value=st[k]) for k in MARIMAPPER_DEFAULTS}
-        ttk.Entry(mrow, textvariable=self.mm["device"], width=10).pack(side="left", padx=(4, 12))
-        ttk.Label(mrow, text="Exposure").pack(side="left")
-        ttk.Entry(mrow, textvariable=self.mm["exposure"], width=5).pack(side="left", padx=4)
-        ttk.Label(left, text="Scan folder (--dir), empty = the 3D map's folder").grid(sticky="w", pady=(6, 0))
-        ttk.Entry(left, textvariable=self.mm["dir"], width=46).grid(sticky="we")
-        ttk.Label(left, text="Other options, e.g. --threshold 100 --no_preview").grid(sticky="w", pady=(6, 0))
-        ttk.Entry(left, textvariable=self.mm["extra"], width=46).grid(sticky="we")
-        for var in self.mm.values():
-            var.trace_add("write", lambda *_: self.show_command())
+        self.flags = {k: tk.BooleanVar(value=bool(st["flags"].get(k, default)))
+                      for k, (_, default) in MARIMAPPER_FLAGS.items()}
+        self.nicknames = dict(st["nicknames"])
         self.command_label = ttk.Label(left, text="", font=("Consolas", 8), wraplength=380, foreground="#555")
         self.command_label.grid(sticky="w", pady=(6, 0))
         self.start_button = ttk.Button(left, text="Start MariMapper on these LEDs", command=self.start_marimapper)
         self.start_button.grid(sticky="w", pady=6)
         self.mm_status = ttk.Label(left, text="", foreground="#262", wraplength=380)
         self.mm_status.grid(sticky="w")
+        self.build_marimapper_tab(mmtab)
+        for var in list(self.mm.values()) + list(self.flags.values()):
+            var.trace_add("write", lambda *_: self.show_command())
+        self.mm["dir"].trace_add("write", lambda *_: self.update())
+        self.mm["device"].trace_add("write", lambda *_: self.device_typed())
         self.marimapper = None       # the running MariMapper window, if any
 
         # the map view is a camera turning around the object's centre; how it was left is kept for next time
@@ -326,6 +372,25 @@ class App:
                            "Drag to turn, right-drag to shift, scroll to zoom")
         self.hover_label = ttk.Label(right, text=self.hover_text)
         self.hover_label.pack(anchor="w")
+
+        # -- statistics: how much of the object is mapped, and where the gaps are ----------------------------------
+        ttk.Label(right, text="Statistics", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 0))
+        self.stats_text = ttk.Label(right, text="", font=("Consolas", 9), justify="left")
+        self.stats_text.pack(anchor="w")
+        ttk.Label(right, text="Longest gaps - double-click one to add it to the ranges "
+                              "(with the LEDs either side set above):").pack(anchor="w", pady=(6, 0))
+        grow = ttk.Frame(right)
+        grow.pack(fill="x")
+        self.gap_list = tk.Listbox(grow, height=8, font=("Consolas", 9), activestyle="none")
+        self.gap_list.pack(side="left", fill="x", expand=True)
+        bar = ttk.Scrollbar(grow, command=self.gap_list.yview)
+        bar.pack(side="left", fill="y")
+        self.gap_list.config(yscrollcommand=bar.set)
+        self.gap_list.bind("<Double-Button-1>", self.add_gap)
+        self.gap_rows = []           # (first, last) for every line of the list
+        self.stats_key = None
+        self.scans = ({}, 0)
+        self.scans_seen = None
 
         self.selected = set()
         self.by_range = set()
@@ -442,6 +507,69 @@ class App:
 
         self.build_frame(hosts, counts, led_count)
         self.draw()
+        self.refresh_stats(hosts, counts, led_count)
+
+    # -- statistics -------------------------------------------------------------------------------------------------
+    def refresh_stats(self, hosts, counts, led_count):
+        if not hasattr(self, "gap_list"):
+            return                   # still building the window
+        folder = self.scan_dir()
+        version = scans_version(folder)
+        if version != self.scans_seen:
+            self.scans_seen = version
+            self.scans = load_scans(folder)
+        key = (self.loaded_map, version, tuple(hosts), tuple(counts))
+        if key == self.stats_key:
+            return                   # nothing changed, keep the list (and what is selected in it)
+        self.stats_key = key
+        views, scan_count = self.scans
+
+        if not self.positions or not led_count:
+            self.stats_text.config(text="Load a 3D map to see what is missing")
+            self.gap_list.delete(0, "end")
+            self.gap_rows = []
+            return
+
+        missing = [i for i in range(led_count) if i not in self.positions]
+        kind = {i: "a" if views.get(i, 0) == 0 else "b" if views[i] == 1 else "c" for i in missing}
+        mapped = led_count - len(missing)
+        lines = [f"{mapped} of {led_count} LEDs mapped ({100 * mapped / led_count:.1f}%), {len(missing)} missing",
+                 f"  a  never detected in any scan   {sum(k == 'a' for k in kind.values()):>5}   aim a camera at them",
+                 f"  b  seen in one scan only        {sum(k == 'b' for k in kind.values()):>5}   scan from another angle",
+                 f"  c  seen in 2+ scans, not mapped {sum(k == 'c' for k in kind.values()):>5}   "
+                 f"marimapper_reconstruct --report",
+                 f"{scan_count} scans in {folder}" if scan_count else f"no scans found in {folder or '(no folder)'}",
+                 ""]
+        first = 0
+        for k, (host, count) in enumerate(zip(hosts, counts)):
+            last = min(first + count, led_count)
+            gone = sum(1 for i in missing if first <= i < last)
+            name = host.replace(".local", "")
+            lines.append(f"  {k + 1}. {name:<24} {first:>4}-{last - 1:<4}  {last - first - gone:>4} mapped, "
+                         f"{gone:>3} missing")
+            first = last
+        self.stats_text.config(text="\n".join(lines))
+
+        self.gap_rows = sorted(gaps_of(missing), key=lambda g: (g[0] - g[1], g[0]))
+        self.gap_list.delete(0, "end")
+        for a, b in self.gap_rows:
+            n = b - a + 1
+            parts = [f"{c} {sum(kind[i] == c for i in range(a, b + 1))}" for c in "abc"]
+            span = f"{a}-{b}" if a != b else str(a)
+            self.gap_list.insert("end", f"{span:>11}  {n:>3} LEDs   " + ", ".join(p for p in parts if p[-2:] != " 0"))
+
+    def add_gap(self, _event=None):
+        sel = self.gap_list.curselection()
+        if not sel:
+            return
+        a, b = self.gap_rows[sel[0]]
+        try:
+            margin = max(0, int(self.missing_margin.get() or 0))
+        except ValueError:
+            margin = 0
+        part = f"{max(0, a - margin)}-{b + margin}"
+        text = self.vars["ranges"].get().strip().rstrip(",")
+        self.vars["ranges"].set(f"{text},{part}" if text else part)
 
     def build_frame(self, hosts, counts, led_count):
         frame = bytearray(led_count * 3)
@@ -464,7 +592,7 @@ class App:
     def watch_map(self):
         """Reads the 3D map again when its file changes, e.g. when MariMapper or marimapper_reconstruct wrote it"""
         path = self.vars["map"].get().strip()
-        if path and self.map_version(path) != self.loaded_map:
+        if (path and self.map_version(path) != self.loaded_map) or scans_version(self.scan_dir()) != self.scans_seen:
             self.update()
         self.root.after(MAP_CHECK_MS, self.watch_map)
 
@@ -603,6 +731,209 @@ class App:
         self.root.clipboard_append(f"--range {text}" if text else "")
         self.status.config(text="Copied" if text else "Nothing to copy")
 
+    # -- MariMapper tab ---------------------------------------------------------------------------------------------
+    def build_marimapper_tab(self, tab):
+        ttk.Label(tab, text="Cameras", font=("Segoe UI", 10, "bold")).grid(sticky="w")
+        ttk.Label(tab, text="Click a camera to use it or not; the ticked ones scan together",
+                  foreground="#555").grid(sticky="w")
+        self.cam_tree = ttk.Treeview(tab, columns=("use", "name"), show="headings", height=5, selectmode="browse")
+        self.cam_tree.heading("use", text="Use")
+        self.cam_tree.heading("name", text="Camera")
+        self.cam_tree.column("use", width=40, anchor="center", stretch=False)
+        self.cam_tree.column("name", width=340)
+        self.cam_tree.grid(sticky="we", pady=(4, 0))
+        self.cam_tree.bind("<ButtonRelease-1>", self.camera_clicked)
+        self.cam_tree.bind("<<TreeviewSelect>>", lambda e: self.preview_follow())
+        row = ttk.Frame(tab)
+        row.grid(sticky="we", pady=4)
+        ttk.Button(row, text="Look again", command=self.refresh_cameras).pack(side="left")
+        ttk.Label(row, text="  Nickname").pack(side="left")
+        self.nick_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.nick_var, width=18).pack(side="left", padx=4)
+        ttk.Button(row, text="Set", width=5, command=self.set_nickname).pack(side="left")
+
+        ttk.Label(tab, text="Cameras (--device), from the list or typed (numbers or stream URLs)").grid(
+            sticky="w", pady=(6, 0))
+        ttk.Entry(tab, textvariable=self.mm["device"], width=46).grid(sticky="we")
+
+        # a live picture of the selected camera, to aim it; at the scan exposure it also counts the light spots
+        prow = ttk.Frame(tab)
+        prow.grid(sticky="we", pady=(10, 0))
+        ttk.Label(prow, text="Preview", font=("Segoe UI", 10, "bold")).pack(side="left")
+        self.preview_button = ttk.Button(prow, text="Show the selected camera", command=self.toggle_preview)
+        self.preview_button.pack(side="left", padx=8)
+        self.preview_dark = tk.BooleanVar(value=True)
+        ttk.Checkbutton(prow, text="at the scan exposure", variable=self.preview_dark,
+                        command=self.preview_restart).pack(side="left")
+        self.preview_canvas = tk.Canvas(tab, width=PREVIEW_SIZE[0], height=PREVIEW_SIZE[1], bg="#111",
+                                        highlightthickness=0)
+        self.preview_canvas.grid(sticky="w", pady=(4, 0))
+        self.preview_label = ttk.Label(tab, text="", foreground="#555", wraplength=380)
+        self.preview_label.grid(sticky="w")
+        self.preview = None          # the running preview: {"cap", "index", "photo", "restore"}
+
+        ttk.Label(tab, text="Options", font=("Segoe UI", 10, "bold")).grid(sticky="w", pady=(10, 0))
+        orow = ttk.Frame(tab)
+        orow.grid(sticky="we")
+        ttk.Label(orow, text="Exposure").pack(side="left")
+        ttk.Entry(orow, textvariable=self.mm["exposure"], width=5).pack(side="left", padx=(4, 12))
+        ttk.Label(orow, text="Threshold (0-255, empty = 128)").pack(side="left")
+        ttk.Entry(orow, textvariable=self.mm["threshold"], width=5).pack(side="left", padx=4)
+        for option, (label, _) in MARIMAPPER_FLAGS.items():
+            ttk.Checkbutton(tab, text=label, variable=self.flags[option]).grid(sticky="w")
+        ttk.Label(tab, text="Scan folder (--dir), empty = the 3D map's folder").grid(sticky="w", pady=(6, 0))
+        ttk.Entry(tab, textvariable=self.mm["dir"], width=46).grid(sticky="we")
+        ttk.Label(tab, text="Other options").grid(sticky="w", pady=(6, 0))
+        ttk.Entry(tab, textvariable=self.mm["extra"], width=46).grid(sticky="we")
+
+        self.cameras = []
+        self.refresh_cameras()
+
+    def device_list(self):
+        return [d.strip() for d in self.mm["device"].get().split(",") if d.strip()]
+
+    def refresh_cameras(self):
+        self.cameras = cameras.list_cameras()
+        self.show_cameras()
+
+    def show_cameras(self):
+        selected = self.cam_tree.selection()
+        used = self.device_list()
+        self.cam_tree.delete(*self.cam_tree.get_children())
+        for (index, _, _), name in zip(self.cameras, cameras.pretty_names(self.cameras, self.nicknames)):
+            self.cam_tree.insert("", "end", iid=str(index), values=(TICK if str(index) in used else "", name))
+        if not self.cameras:
+            self.cam_tree.insert("", "end", iid="none", values=("", "No cameras found - plug them in, then "
+                                                                    "Look again"))
+        if selected and self.cam_tree.exists(selected[0]):
+            self.cam_tree.selection_set(selected[0])
+
+    def camera_clicked(self, event):
+        iid = self.cam_tree.identify_row(event.y)
+        if not iid or iid == "none" or self.cam_tree.identify_column(event.x) != "#1":
+            return                   # only a click in the Use column ticks; elsewhere it only selects
+        used = self.device_list()
+        used = [d for d in used if d != iid] if iid in used else used + [iid]
+        # cameras by number in order, then anything typed (stream URLs) as it was
+        numbers = sorted((d for d in used if d.isdigit()), key=int)
+        self.mm["device"].set(",".join(numbers + [d for d in used if not d.isdigit()]))
+
+    def device_typed(self):
+        if hasattr(self, "cam_tree"):
+            used = self.device_list()
+            for iid in self.cam_tree.get_children():
+                if iid != "none":
+                    self.cam_tree.set(iid, "use", TICK if iid in used else "")
+
+    def set_nickname(self):
+        sel = self.cam_tree.selection()
+        if not sel or sel[0] == "none":
+            return
+        path = self.cameras[int(sel[0])][2]
+        if not path:
+            return
+        nick = self.nick_var.get().strip()
+        if nick:
+            self.nicknames[path] = nick
+        else:
+            self.nicknames.pop(path, None)
+        save_state({"nicknames": self.nicknames})
+        self.show_cameras()
+
+    # -- camera preview ---------------------------------------------------------------------------------------------
+    def selected_camera(self):
+        sel = self.cam_tree.selection()
+        return int(sel[0]) if sel and sel[0] != "none" else None
+
+    def toggle_preview(self):
+        if self.preview:
+            self.stop_preview()
+        else:
+            self.start_preview()
+
+    def preview_follow(self):
+        """Selecting another camera while the preview runs switches it over"""
+        index = self.selected_camera()
+        if index is not None:
+            self.nick_var.set(self.nicknames.get(self.cameras[index][2], ""))
+        if self.preview and index is not None and index != self.preview["index"]:
+            self.preview_restart()
+
+    def preview_restart(self):
+        if self.preview:
+            self.stop_preview()
+            self.start_preview()
+
+    def start_preview(self):
+        import cv2
+        if self.marimapper is not None:
+            self.preview_label.config(text="MariMapper is using the cameras")
+            return
+        index = self.selected_camera()
+        if index is None:
+            self.preview_label.config(text="Select a camera in the list first")
+            return
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)     # the same numbering MariMapper uses
+        if not cap.isOpened():
+            self.preview_label.config(text=f"Camera {index} doesn't open (in use by another program?)")
+            return
+        # remember the camera's own settings, so the scan exposure doesn't stay on it afterwards
+        restore = {p: cap.get(p) for p in (cv2.CAP_PROP_AUTO_EXPOSURE, cv2.CAP_PROP_EXPOSURE, cv2.CAP_PROP_GAIN)}
+        if self.preview_dark.get():
+            try:
+                cap.set(cv2.CAP_PROP_AUTO_EXPOSURE, 0)   # what MariMapper does before a scan
+                cap.set(cv2.CAP_PROP_GAIN, 0)
+                cap.set(cv2.CAP_PROP_EXPOSURE, int(self.mm["exposure"].get()))
+            except ValueError:
+                pass
+        self.preview = {"cap": cap, "index": index, "photo": None, "restore": restore}
+        self.preview_button.config(text="Stop the preview")
+        self.root.after(PREVIEW_MS, self.preview_step)
+
+    def stop_preview(self):
+        if not self.preview:
+            return
+        cap = self.preview["cap"]
+        for prop, value in self.preview["restore"].items():
+            cap.set(prop, value)
+        cap.release()
+        self.preview = None
+        self.preview_button.config(text="Show the selected camera")
+        self.preview_canvas.delete("all")
+        self.preview_label.config(text="")
+
+    def preview_step(self):
+        if not self.preview:
+            return
+        import cv2
+        from PIL import Image, ImageTk
+        ok, image = self.preview["cap"].read()
+        if ok:
+            try:
+                threshold = int(self.mm["threshold"].get() or 128)
+            except ValueError:
+                threshold = 128
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+            count, _, _, centres = cv2.connectedComponentsWithStats((gray > threshold).astype("uint8"))
+            h, w = image.shape[:2]
+            scale = min(PREVIEW_SIZE[0] / w, PREVIEW_SIZE[1] / h)
+            view = cv2.resize(image, (int(w * scale), int(h * scale)))
+            if self.preview_dark.get():
+                view = cv2.convertScaleAbs(view, alpha=4)   # the dark exposure is nearly black otherwise
+            for u, v in centres[1:]:
+                cv2.circle(view, (int(u * scale), int(v * scale)), 6, (0, 255, 0), 1)
+            photo = ImageTk.PhotoImage(Image.fromarray(cv2.cvtColor(view, cv2.COLOR_BGR2RGB)))
+            self.preview["photo"] = photo                   # Tk only shows it while a reference is kept
+            self.preview_canvas.delete("all")
+            self.preview_canvas.create_image(0, 0, anchor="nw", image=photo)
+            name = cameras.pretty_names(self.cameras, self.nicknames)[self.preview["index"]]
+            spots = count - 1
+            self.preview_label.config(
+                text=f"{name}: {spots} light spot{'s' if spots != 1 else ''} above the threshold"
+                     + (" - light the LEDs on the Highlight tab to see which ones it can see"
+                        if self.preview_dark.get() else ""))
+        self.root.after(PREVIEW_MS, self.preview_step)
+
     # -- MariMapper ---------------------------------------------------------------------------------------------
     def scan_dir(self):
         folder = self.mm["dir"].get().strip()
@@ -631,6 +962,12 @@ class App:
                "--dir", folder,
                "--exposure", self.mm["exposure"].get().strip(),
                "--range", text]
+        threshold = self.mm["threshold"].get().strip()
+        if threshold:
+            if not threshold.isdigit() or int(threshold) > 254:
+                raise ValueError("the threshold is a number from 0 to 254")
+            cmd += ["--threshold", threshold]
+        cmd += [option for option, var in self.flags.items() if var.get()]
         try:
             # posix=False keeps Windows backslashes, but also the quotes around "a folder with spaces"
             return cmd + [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t
@@ -665,7 +1002,9 @@ class App:
         except ValueError as e:
             self.mm_status.config(text=f"Can't start MariMapper: {e}")
             return
-        save_state({k: v.get() for k, v in self.mm.items()})
+        save_state(dict({k: v.get() for k, v in self.mm.items()},
+                        flags={k: v.get() for k, v in self.flags.items()}))
+        self.stop_preview()           # MariMapper needs the cameras
 
         # stop lighting the LEDs first, MariMapper drives them from now on
         self.marimapper = True
@@ -717,6 +1056,7 @@ class App:
             time.sleep(1 / SEND_HZ)
 
     def close(self):
+        self.stop_preview()
         with self.lock:
             job = self.frame
             self.frame = None
