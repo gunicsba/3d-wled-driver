@@ -5,13 +5,20 @@
 Every field applies as you type or drag, nothing needs a restart. Click an LED in the map view to add it as an
 area centre ("near"), click it again to remove it. The result is shown as ranges, ready for MariMapper's --range.
 
+"Start MariMapper" scans the highlighted LEDs: it stops lighting them (two senders make the LEDs flicker) and opens
+MariMapper in its own window with --range set to them. When that window is closed, the 3D map is read again and
+the LEDs are lit as before.
+
 The modules, LED split and map default to the XMasTractor app's saved settings. Don't run the app's live output at
 the same time: both would stream to the modules and the picture would flicker between them.
 """
 import csv
 import json
 import os
+import shlex
+import shutil
 import socket
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -30,6 +37,50 @@ COLOR_RANGE = (255, 120, 0)      # orange: picked by number
 COLOR_NEAR = (0, 200, 255)       # cyan: picked by area
 COLOR_BOTH = (255, 255, 255)
 VIEWS = {"front (x, y)": (0, 1), "side (z, y)": (2, 1), "top (x, z)": (0, 2)}
+STATE_FILE = os.path.join(HERE, "highlight_state.json")   # the MariMapper settings, kept between runs
+MARIMAPPER_DEFAULTS = {"device": "0", "exposure": "-10", "dir": "", "extra": ""}
+
+
+def load_state():
+    out = dict(MARIMAPPER_DEFAULTS)
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            out.update({k: str(v) for k, v in json.load(f).items() if k in out})
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def save_state(state):
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=1)
+    except OSError:
+        pass
+
+
+def marimapper_exe():
+    found = shutil.which("marimapper")
+    if found:
+        return found
+    local = os.path.join(os.path.expanduser("~"), ".local", "bin", "marimapper.exe")    # where uv tool puts it
+    return local if os.path.isfile(local) else "marimapper"
+
+
+def is_ip(host):
+    try:
+        socket.inet_aton(host)
+        return True
+    except OSError:
+        return False
+
+
+def known_ip(host):
+    """The module's IP if it is one or has been looked up already (the sender looks them up), else the name."""
+    if is_ip(host):
+        return host
+    known = common._resolved.get(host)
+    return known[0] if known else host
 
 
 def saved_settings():
@@ -181,6 +232,31 @@ class App:
         self.status = ttk.Label(left, text="", foreground="#a33", wraplength=380)
         self.status.grid(sticky="w")
 
+        # -- MariMapper -----------------------------------------------------------------------------------------
+        ttk.Separator(left).grid(sticky="we", pady=10)
+        ttk.Label(left, text="MariMapper", font=("Segoe UI", 10, "bold")).grid(sticky="w")
+        st = load_state()
+        mrow = ttk.Frame(left)
+        mrow.grid(sticky="we", pady=(4, 0))
+        ttk.Label(mrow, text="Cameras (--device)").pack(side="left")
+        self.mm = {k: tk.StringVar(value=st[k]) for k in MARIMAPPER_DEFAULTS}
+        ttk.Entry(mrow, textvariable=self.mm["device"], width=10).pack(side="left", padx=(4, 12))
+        ttk.Label(mrow, text="Exposure").pack(side="left")
+        ttk.Entry(mrow, textvariable=self.mm["exposure"], width=5).pack(side="left", padx=4)
+        ttk.Label(left, text="Scan folder (--dir), empty = the 3D map's folder").grid(sticky="w", pady=(6, 0))
+        ttk.Entry(left, textvariable=self.mm["dir"], width=46).grid(sticky="we")
+        ttk.Label(left, text="Other options, e.g. --threshold 100 --no_preview").grid(sticky="w", pady=(6, 0))
+        ttk.Entry(left, textvariable=self.mm["extra"], width=46).grid(sticky="we")
+        for var in self.mm.values():
+            var.trace_add("write", lambda *_: self.show_command())
+        self.command_label = ttk.Label(left, text="", font=("Consolas", 8), wraplength=380, foreground="#555")
+        self.command_label.grid(sticky="w", pady=(6, 0))
+        self.start_button = ttk.Button(left, text="Start MariMapper on these LEDs", command=self.start_marimapper)
+        self.start_button.grid(sticky="w", pady=6)
+        self.mm_status = ttk.Label(left, text="", foreground="#262", wraplength=380)
+        self.mm_status.grid(sticky="w")
+        self.marimapper = None       # the running MariMapper window, if any
+
         vrow = ttk.Frame(right)
         vrow.pack(fill="x")
         ttk.Label(vrow, text="View").pack(side="left")
@@ -265,6 +341,7 @@ class App:
         self.result.delete("1.0", "end")
         self.result.insert("1.0", text)
         self.status.config(text="\n".join(errors))
+        self.show_command()
 
         self.build_frame(hosts, counts, led_count)
         self.draw()
@@ -279,8 +356,9 @@ class App:
                 COLOR_RANGE if i in self.by_range else COLOR_NEAR)
             frame[i * 3:i * 3 + 3] = bytes(int(c * k) for c in colour)
         with self.lock:
+            # while MariMapper runs it owns the LEDs
             self.frame = (self.vars["host"].get(), self.vars["per_module"].get(), frame) if (
-                self.output.get() and hosts) else None
+                self.output.get() and hosts and self.marimapper is None) else None
 
     # -- map view ---------------------------------------------------------------------------------------------------
     def draw(self):
@@ -351,6 +429,105 @@ class App:
         self.root.clipboard_clear()
         self.root.clipboard_append(f"--range {text}" if text else "")
         self.status.config(text="Copied" if text else "Nothing to copy")
+
+    # -- MariMapper ---------------------------------------------------------------------------------------------
+    def scan_dir(self):
+        folder = self.mm["dir"].get().strip()
+        if folder:
+            return folder
+        path = self.vars["map"].get().strip()
+        return os.path.dirname(os.path.abspath(path)) if path else ""
+
+    def marimapper_command(self, servers):
+        """The command as a list; raises ValueError with the reason when it can't be built."""
+        text = to_ranges(self.selected)
+        if not text:
+            raise ValueError("highlight some LEDs first, they are what MariMapper scans")
+        if not servers:
+            raise ValueError("no modules given")
+        folder = self.scan_dir()
+        if not folder:
+            raise ValueError("no scan folder: give one, or load a 3D map")
+        try:
+            int(self.mm["exposure"].get())
+        except ValueError:
+            raise ValueError("the exposure is a whole number, like -9")
+        cmd = [marimapper_exe(), "wled",
+               "--device", self.mm["device"].get().strip() or "0",
+               "--server", ",".join(servers),
+               "--dir", folder,
+               "--exposure", self.mm["exposure"].get().strip(),
+               "--range", text]
+        try:
+            # posix=False keeps Windows backslashes, but also the quotes around "a folder with spaces"
+            return cmd + [t[1:-1] if len(t) > 1 and t[0] == t[-1] == '"' else t
+                          for t in shlex.split(self.mm["extra"].get(), posix=False)]
+        except ValueError as e:
+            raise ValueError(f"other options: {e}")
+
+    def show_command(self):
+        if not hasattr(self, "command_label"):
+            return                   # still building the window
+        try:
+            hosts = common.parse_hosts(self.vars["host"].get())
+            cmd = self.marimapper_command([known_ip(h) for h in hosts])
+            cmd[0] = "marimapper"
+            text = subprocess.list2cmdline(cmd)
+            self.command_label.config(text=text if len(text) < 600 else text[:600] + " ...", foreground="#555")
+        except ValueError as e:
+            self.command_label.config(text=f"Can't start MariMapper yet: {e}", foreground="#a33")
+
+    def start_marimapper(self):
+        if self.marimapper is not None:
+            self.mm_status.config(text="MariMapper is already running, close its window first")
+            return
+        hosts = common.parse_hosts(self.vars["host"].get())
+        servers = [common.resolve(h) for h in hosts]      # MariMapper wants IP addresses
+        unresolved = [h for h, ip in zip(hosts, servers) if not is_ip(ip)]   # resolve() gives the name back
+        if unresolved:
+            self.mm_status.config(text=f"Can't find the module(s) {', '.join(unresolved)} on the network")
+            return
+        try:
+            cmd = self.marimapper_command(servers)
+        except ValueError as e:
+            self.mm_status.config(text=f"Can't start MariMapper: {e}")
+            return
+        save_state({k: v.get() for k, v in self.mm.items()})
+
+        # stop lighting the LEDs first, MariMapper drives them from now on
+        self.marimapper = True
+        self.update()
+
+        # its own console, so its "Start scan? [y/n]" prompt can be answered there. The window waits for a key when
+        # MariMapper ends, so its report about the gaps can still be read
+        inner = subprocess.list2cmdline(cmd)
+        try:
+            self.marimapper = subprocess.Popen(
+                f'cmd /s /c "title MariMapper & {inner} & echo. & echo MariMapper has ended. & pause"',
+                creationflags=subprocess.CREATE_NEW_CONSOLE)
+        except OSError as e:
+            self.marimapper = None
+            self.update()
+            self.mm_status.config(text=f"Can't start MariMapper: {e}")
+            return
+        count = len(self.selected)
+        self.start_button.state(["disabled"])
+        self.mm_status.config(text=f"MariMapper is running on {count} LEDs, answer it in its own window. "
+                                   f"The LEDs are left to it until that window is closed.")
+        self.root.after(1000, self.watch_marimapper)
+
+    def watch_marimapper(self):
+        if self.marimapper is None or self.marimapper.poll() is None:
+            self.root.after(1000, self.watch_marimapper)
+            return
+        self.marimapper = None
+        self.start_button.state(["!disabled"])
+        before = len(self.positions)
+        self.loaded_map = None        # MariMapper has probably written a new 3D map
+        self.update()
+        after = len(self.positions)
+        self.mm_status.config(text=f"MariMapper has ended. The 3D map was read again: {after} LEDs"
+                                   + (f" ({after - before:+d})" if self.positions else ""))
 
     def sender(self):
         seq = 0
