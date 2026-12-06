@@ -50,7 +50,7 @@ def main():
         for i, off in enumerate(offsets):
             buf[off:off + 3] = frame[i * 3:i * 3 + 3]
         h = int(TILE_W * ny / nx)
-        tiles.append((eff.label, Image.frombytes("RGB", (nx, ny), bytes(buf)).resize((TILE_W, h), Image.BICUBIC)))
+        tiles.append((eff.title, Image.frombytes("RGB", (nx, ny), bytes(buf)).resize((TILE_W, h), Image.BICUBIC)))
         print("rendered", eff.label)
     rows = -(-len(tiles) // COLUMNS)
     pad, cap = 10, 24
