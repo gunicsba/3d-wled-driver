@@ -97,6 +97,10 @@ Every effect also runs on its own: `py scripts/snow.py`, `py scripts/tree.py`, a
 | Spinning logo | `logo.py` | Any picture, sampled at each LED and spun like a coin |
 | Dancing Santa | `santa.py` | Santa dancing in time with a tempo you set |
 | Tractor | `tractor.py` | A tractor driving across with turning wheels, in colours you choose |
+| Police lights | `police.py` | Red left, blue right: double flashes with a white burst, wig-wag, or turning beacon beams; a third colour for the middle; `--cols`/`--rows` turn it into a flashing checkerboard (3 x 3 ...); colours (amber for a tractor beacon) and speed adjustable |
+| Light bar | `lightbar.py` | Bands that light one after the other: bounce (Knight Rider), chase, fill or alternate, at any angle |
+| Strobe | `strobe.py` | Short flashes on random pieces of strip to a BPM; only a share of the LEDs at a time |
+| Disco floor | `disco.py` | Squares that each flash a random colour on every beat (party, xmas or police palette) |
 | Rainbow | `rainbow.py` | Rainbow rings or a colour wheel around a centre you pick, moving with a BPM |
 | Hungarian flag | `flag_hu.py` | The flag waving in the wind, with gusts |
 | Snowfall | `snow.py` | Flakes of different sizes, with a snow pile that grows and melts |
@@ -104,6 +108,11 @@ Every effect also runs on its own: `py scripts/snow.py`, `py scripts/tree.py`, a
 | Tetris | `tetris.py` | Playable with the keyboard, or with a bot (`--demo`); `--simple` uses square blocks |
 | Pong | `pong.py` | One bar at the bottom, keep the ball in the air; it speeds up on every bounce |
 | Music | `music.py` | Reacts to whatever your PC plays: spectrum, VU, rainbow, rings, a flag with water droplets, a dancing stickman, a winking owl |
+
+The app (`gui.py`) also has a **phone remote**: it shows its address (http://&lt;laptop IP&gt;:8080) under the Blackout
+button; open it on a phone on the same WiFi to pick effects, change their settings, crossfade, black out and set the
+brightness. **Touch mode** gives the numbers big -1 / -0.1 / +0.1 / +1 buttons, and the **power limit** dims bright
+frames so the LEDs never draw more than the given share of all white (like WLED's current limiter).
 
 The music effects listen to the PC's audio output (Windows WASAPI loopback), so Spotify, YouTube or anything else works. Start the music first, then the effect; `--low-latency` makes it react a little sooner. Numpy and pyaudiowpatch are only needed for these.
 
