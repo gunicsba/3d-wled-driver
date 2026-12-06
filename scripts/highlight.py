@@ -3,7 +3,9 @@
     python highlight.py
 
 Every field applies as you type or drag, nothing needs a restart. Click an LED in the map view to add it as an
-area centre ("near"), click it again to remove it. The result is shown as ranges, ready for MariMapper's --range.
+area centre ("near"), click it again to remove it. "Missing from the 3D map" picks every LED the map doesn't have,
+with a few LEDs either side of each gap so a scan of them also sees mapped LEDs and can be registered. The result is
+shown as ranges, ready for MariMapper's --range. The map is read again whenever its file changes.
 
 "Start MariMapper" scans the highlighted LEDs: it stops lighting them (two senders make the LEDs flicker) and opens
 MariMapper in its own window with --range set to them. When that window is closed, the 3D map is read again and
@@ -35,7 +37,9 @@ SEND_HZ = 10             # frames per second; the modules leave live mode 2.5 s 
 CANVAS = 560
 COLOR_RANGE = (255, 120, 0)      # orange: picked by number
 COLOR_NEAR = (0, 200, 255)       # cyan: picked by area
-COLOR_BOTH = (255, 255, 255)
+COLOR_MISSING = (255, 0, 160)    # magenta: missing from the 3D map (and the LEDs next to the gaps)
+COLOR_BOTH = (255, 255, 255)     # picked in more than one way
+MAP_CHECK_MS = 2000              # how often the 3D map file is checked for a newer version
 VIEWS = {"front (x, y)": (0, 1), "side (z, y)": (2, 1), "top (x, z)": (0, 2)}
 STATE_FILE = os.path.join(HERE, "highlight_state.json")   # the MariMapper settings, kept between runs
 MARIMAPPER_DEFAULTS = {"device": "0", "exposure": "-10", "dir": "", "extra": ""}
@@ -199,6 +203,8 @@ class App:
         ttk.Entry(row, textvariable=self.vars["map"], width=38).pack(side="left", fill="x", expand=True)
         ttk.Button(row, text="...", width=3, command=self.browse).pack(side="left", padx=(4, 0))
         self.vars["map"].trace_add("write", lambda *_: self.update())
+        self.map_info = ttk.Label(left, text="", foreground="#555")
+        self.map_info.grid(sticky="w")
 
         ttk.Separator(left).grid(sticky="we", pady=10)
         field("Ranges by number, e.g. 300-500,1600-1900,42", "ranges", "")
@@ -212,6 +218,18 @@ class App:
             side="left", fill="x", expand=True)
         self.radius_label = ttk.Label(rrow, width=5)
         self.radius_label.pack(side="left")
+
+        mrow = ttk.Frame(left)
+        mrow.grid(sticky="we", pady=(6, 0))
+        self.missing = tk.BooleanVar(value=False)
+        ttk.Checkbutton(mrow, text="Missing from the 3D map, with", variable=self.missing,
+                        command=self.update).pack(side="left")
+        # a scan only registers when it also sees LEDs that are in the map already, so take a few around each gap
+        self.missing_margin = tk.StringVar(value="3")
+        ttk.Spinbox(mrow, from_=0, to=50, width=4, textvariable=self.missing_margin,
+                    command=self.update).pack(side="left", padx=4)
+        ttk.Label(mrow, text="LEDs either side").pack(side="left")
+        self.missing_margin.trace_add("write", lambda *_: self.update())
 
         ttk.Label(left, text="Brightness of the highlighted LEDs").grid(sticky="w", pady=(6, 0))
         self.bright = tk.IntVar(value=80)
@@ -278,9 +296,12 @@ class App:
         self.selected = set()
         self.by_range = set()
         self.by_near = set()
+        self.by_missing = set()
+        self.missing_count = 0
         threading.Thread(target=self.sender, daemon=True).start()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.update()
+        self.root.after(MAP_CHECK_MS, self.watch_map)
 
     # -- inputs ---------------------------------------------------------------------------------------------------
     def browse(self):
@@ -293,11 +314,20 @@ class App:
         hosts = common.parse_hosts(self.vars["host"].get())
         return hosts, common.module_counts(self.vars["per_module"].get(), len(hosts))
 
+    @staticmethod
+    def map_version(path):
+        """The path and when the file was last written, so a map MariMapper rewrites is read again"""
+        try:
+            return path, os.path.getmtime(path)
+        except OSError:
+            return path, None
+
     def load_map_if_changed(self):
         path = self.vars["map"].get().strip()
-        if path == self.loaded_map:
+        version = self.map_version(path)
+        if version == self.loaded_map:
             return
-        self.loaded_map = path
+        self.loaded_map = version
         self.positions = {}
         self.map_error = ""
         if path:
@@ -334,10 +364,28 @@ class App:
         self.centres = set(centres)
         self.by_near = leds_near(self.positions, centres, self.radius.get(), led_count)
 
-        self.selected = self.by_range | self.by_near
+        self.by_missing = set()
+        self.missing_count = led_count - len([i for i in self.positions if i < led_count]) if self.positions else 0
+        if self.missing.get() and self.positions:
+            try:
+                margin = max(0, int(self.missing_margin.get() or 0))
+            except ValueError:
+                margin = 0
+                errors.append("LEDs either side of the gaps: a whole number")
+            for i in range(led_count):
+                if i not in self.positions:
+                    self.by_missing.update(range(max(0, i - margin), min(led_count, i + margin + 1)))
+        elif self.missing.get():
+            errors.append("Missing: load a 3D map first")
+
+        self.selected = self.by_range | self.by_near | self.by_missing
         text = to_ranges(self.selected)
-        self.summary.config(text=f"{len(self.selected)} LEDs highlighted"
-                                 f"  ({len(self.by_range)} by number, {len(self.by_near)} by area)")
+        parts = [f"{len(self.by_range)} by number", f"{len(self.by_near)} by area"]
+        if self.by_missing:
+            parts.append(f"{len(self.by_missing)} missing or next to a gap")
+        self.summary.config(text=f"{len(self.selected)} LEDs highlighted  ({', '.join(parts)})")
+        self.map_info.config(text=f"3D map: {len(self.positions)} of {led_count} LEDs, {self.missing_count} missing"
+                             if self.positions else "")
         self.result.delete("1.0", "end")
         self.result.insert("1.0", text)
         self.status.config(text="\n".join(errors))
@@ -352,13 +400,24 @@ class App:
         if self.dim_rest.get():
             frame[:] = bytes((6, 6, 6)) * led_count
         for i in self.selected:
-            colour = COLOR_BOTH if (i in self.by_range and i in self.by_near) else (
-                COLOR_RANGE if i in self.by_range else COLOR_NEAR)
+            colour = self.colour_of(i)
             frame[i * 3:i * 3 + 3] = bytes(int(c * k) for c in colour)
         with self.lock:
             # while MariMapper runs it owns the LEDs
             self.frame = (self.vars["host"].get(), self.vars["per_module"].get(), frame) if (
                 self.output.get() and hosts and self.marimapper is None) else None
+
+    def colour_of(self, i):
+        ways = [colour for colour, picked in ((COLOR_RANGE, self.by_range), (COLOR_NEAR, self.by_near),
+                                              (COLOR_MISSING, self.by_missing)) if i in picked]
+        return ways[0] if len(ways) == 1 else COLOR_BOTH
+
+    def watch_map(self):
+        """Reads the 3D map again when its file changes, e.g. when MariMapper or marimapper_reconstruct wrote it"""
+        path = self.vars["map"].get().strip()
+        if path and self.map_version(path) != self.loaded_map:
+            self.update()
+        self.root.after(MAP_CHECK_MS, self.watch_map)
 
     # -- map view ---------------------------------------------------------------------------------------------------
     def draw(self):
@@ -385,12 +444,8 @@ class App:
         for x, y, i in zip(sx, sy, ids):
             if i in self.centres:
                 fill, r = "#ff3030", 5
-            elif i in self.by_range and i in self.by_near:
-                fill, r = "#ffffff", 3
-            elif i in self.by_range:
-                fill, r = "#ff8000", 3
-            elif i in self.by_near:
-                fill, r = "#00c8ff", 3
+            elif i in self.selected:
+                fill, r = "#%02x%02x%02x" % self.colour_of(i), 3
             else:
                 fill, r = "#555", 2
             c.create_oval(x - r, y - r, x + r, y + r, fill=fill, outline="")
