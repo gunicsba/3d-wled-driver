@@ -62,6 +62,9 @@ HEAVY_EFFECTS = {"snow": 49, "flag_hu": 45, "swords": 44, "dvd": 41, "collide": 
                  "logo": 29, "tractor": 27}
 MID_W = 330                                         # the middle column, wide enough for finger-sized controls
 BRI_STEP = 13                                       # the brightness - / + buttons: about 5 % a press
+# Effects left out of the app (the deck lists, the overlay and the phone); their scripts still work on their own.
+# Take a name out of this set to bring it back.
+HIDDEN_EFFECTS = {"tree", "logo", "santa", "marquee"}
 HEAVY_MARK = "  ⚠ heavy"
 GLOBAL_DESTS = {"host", "leds", "leds_per_module", "map", "fps", "skip_first", "skip_last", "min_y", "max_y", "flip_v", "flip_x", "background",
                 "bg_brightness", "duration", "list_devices",
@@ -1411,9 +1414,9 @@ class App:
         self.g.update(state.get("g", {}))
         if len(self.g["mirror_leds"]) != 2:                 # an older version took three LEDs: that plane is gone
             self.g["mirror_leds"] = []
-        self.effects = {name: Effect(label, name) for label, name in EFFECTS}
+        self.effects = {name: Effect(label, name) for label, name in EFFECTS if name not in HIDDEN_EFFECTS}
         decks = {}
-        for ident, default in (("A", "tree"), ("B", "snow")):
+        for ident, default in (("A", "sweep"), ("B", "snow")):
             d = state.get("decks", {}).get(ident, {})
             effect = d.get("effect", default)
             decks[ident] = Deck(ident, effect if effect in self.effects else default, d.get("values", {}))
