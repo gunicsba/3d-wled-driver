@@ -1,4 +1,4 @@
-"""Police lights: red on the left, blue on the right, flashing, streamed over DDP.
+"""Light tower (police lights): red on the left, blue on the right, flashing, streamed over DDP.
 
     python scripts/police.py
     python scripts/police.py --mode wigwag --speed 1.5

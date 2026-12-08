@@ -97,7 +97,7 @@ Every effect also runs on its own: `py scripts/snow.py`, `py scripts/tree.py`, a
 | Spinning logo | `logo.py` | Any picture, sampled at each LED and spun like a coin |
 | Dancing Santa | `santa.py` | Santa dancing in time with a tempo you set |
 | Tractor | `tractor.py` | A tractor driving across with turning wheels, in colours you choose |
-| Police lights | `police.py` | Red left, blue right: double flashes with a white burst, wig-wag, or turning beacon beams; a third colour for the middle; `--cols`/`--rows` turn it into a flashing checkerboard (3 x 3 ...); colours (amber for a tractor beacon) and speed adjustable |
+| Light tower | `police.py` | Red left, blue right: double flashes with a white burst, wig-wag, or turning beacon beams; a third colour for the middle; `--cols`/`--rows` turn it into a flashing checkerboard (3 x 3 ...); colours (amber for a tractor beacon) and speed adjustable |
 | Light bar | `lightbar.py` | Bands that light one after the other: bounce (Knight Rider), chase, fill or alternate, at any angle |
 | Strobe | `strobe.py` | Short flashes on random pieces of strip to a BPM; only a share of the LEDs at a time |
 | Disco floor | `disco.py` | Squares that each flash a random colour on every beat (party, xmas or police palette) |

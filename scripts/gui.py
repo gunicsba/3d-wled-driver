@@ -52,7 +52,7 @@ def setup_logging():
                                                exc_info=(a.exc_type, a.exc_value, a.exc_traceback))
 EFFECTS = [("Sweep line", "sweep"), ("Christmas tree", "tree"), ("Explosion", "boom"), ("Colliding lines", "collide"), ("Running text", "marquee"), ("Laser swords", "swords"),
            ("Pac-Man", "pacman"), ("Spinning logo", "logo"), ("Dancing Santa", "santa"), ("Tractor", "tractor"),
-           ("Police lights", "police"), ("Light bar", "lightbar"), ("Strobe", "strobe"), ("Disco floor", "disco"), ("Rainbow", "rainbow"), ("Hungarian flag", "flag_hu"), ("Snowfall", "snow"), ("DVD shapes", "dvd"),
+           ("Light tower", "police"), ("Light bar", "lightbar"), ("Strobe", "strobe"), ("Disco floor", "disco"), ("Rainbow", "rainbow"), ("Hungarian flag", "flag_hu"), ("Snowfall", "snow"), ("DVD shapes", "dvd"),
            ("Fireworks", "fireworks"), ("Colour waves", "waves"), ("Dancing stickman", "stickman"),
            ("Tetris (keys)", "tetris"), ("Pong (keys)", "pong"), ("Music visualiser", "music")]
 # Effects that take 25 ms or more per frame on the tractor's 2423 mapped LEDs (measured 2026-12-06): at 30 fps
